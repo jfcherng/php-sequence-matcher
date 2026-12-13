@@ -55,6 +55,9 @@ final class SequenceMatcher
     /** @var string[] characters treated as whitespace when ignoreWhitespace is enabled */
     private const array WHITESPACE_CHARS = [' ', "\t", "\r", "\n"];
 
+    /** @var int ranges at most this long are matched by the direct scan */
+    private const int FAST_PATH_MINIMUM_RANGE = 8;
+
     /**
      * @var null|\Closure callback to determine if a line is "junk" or not
      */
@@ -90,7 +93,17 @@ final class SequenceMatcher
      */
     private array $b2j = [];
 
+    /**
+     * @var bool whether holds every element of (i.e. no popular element was dropped)
+     */
+    private bool $b2jComplete = true;
+
     private SequenceMatcherOptions $options;
+
+    /**
+     * @var null|\Closure(int,int,int,int):int[] cached first-class callable of findLongestMatch()
+     */
+    private ?\Closure $selfFindLongestMatch = null;
 
     private array $matchingBlocks = [];
 
@@ -250,17 +263,28 @@ final class SequenceMatcher
         $bestJ = $blo;
         $bestSize = 0;
 
-        $fastPath = SequenceMatcherFastPath::find(
-            $this->at,
-            $this->bt,
-            $this->b2j,
-            $this->junkDict,
-            $alo,
-            $ahi,
-            $blo,
-            $bhi,
-            $this->findLongestMatch(...),
-        );
+        $at = $this->at;
+        $bt = $this->bt;
+        $b2j = $this->b2j;
+        $junkDict = $this->junkDict;
+        $b2jComplete = $this->b2jComplete;
+
+        // The fast paths only pay off for non-trivial ranges. For tiny ones the
+        // direct scan below is cheaper than the fast-path bookkeeping.
+        $fastPath = ($ahi - $alo > self::FAST_PATH_MINIMUM_RANGE || $bhi - $blo > self::FAST_PATH_MINIMUM_RANGE)
+            ? SequenceMatcherFastPath::find(
+                $at,
+                $bt,
+                $b2j,
+                $junkDict,
+                $b2jComplete,
+                $alo,
+                $ahi,
+                $blo,
+                $bhi,
+                $this->selfFindLongestMatch ??= $this->findLongestMatch(...),
+            )
+            : null;
         if (isset($fastPath)) {
             return $fastPath;
         }
@@ -268,12 +292,12 @@ final class SequenceMatcher
         $j2Len = [];
 
         for ($i = $alo; $i < $ahi; ++$i) {
-            if (null === ($element = $this->at[$i] ?? null)) {
+            if (null === ($element = $at[$i] ?? null)) {
                 continue;
             }
 
             $newJ2Len = [];
-            $jDict = $this->b2j[$element] ?? [];
+            $jDict = $b2j[$element] ?? [];
 
             foreach ($jDict as $j) {
                 if ($j < $blo) {
@@ -300,8 +324,8 @@ final class SequenceMatcher
         while (
             $bestI > $alo
             && $bestJ > $blo
-            && $this->at[$bestI - 1] === $this->bt[$bestJ - 1]
-            && !$this->isBJunk($this->bt[$bestJ - 1])
+            && $at[$bestI - 1] === $bt[$bestJ - 1]
+            && !isset($junkDict[$bt[$bestJ - 1]])
         ) {
             --$bestI;
             --$bestJ;
@@ -311,8 +335,8 @@ final class SequenceMatcher
         while (
             $bestI + $bestSize < $ahi
             && $bestJ + $bestSize < $bhi
-            && $this->at[$bestI + $bestSize] === $this->bt[$bestJ + $bestSize]
-            && !$this->isBJunk($this->bt[$bestJ + $bestSize])
+            && $at[$bestI + $bestSize] === $bt[$bestJ + $bestSize]
+            && !isset($junkDict[$bt[$bestJ + $bestSize]])
         ) {
             ++$bestSize;
         }
@@ -320,8 +344,8 @@ final class SequenceMatcher
         while (
             $bestI > $alo
             && $bestJ > $blo
-            && $this->at[$bestI - 1] === $this->bt[$bestJ - 1]
-            && $this->isBJunk($this->bt[$bestJ - 1])
+            && $at[$bestI - 1] === $bt[$bestJ - 1]
+            && isset($junkDict[$bt[$bestJ - 1]])
         ) {
             --$bestI;
             --$bestJ;
@@ -331,8 +355,8 @@ final class SequenceMatcher
         while (
             $bestI + $bestSize < $ahi
             && $bestJ + $bestSize < $bhi
-            && $this->at[$bestI + $bestSize] === $this->bt[$bestJ + $bestSize]
-            && $this->isBJunk($this->bt[$bestJ + $bestSize])
+            && $at[$bestI + $bestSize] === $bt[$bestJ + $bestSize]
+            && isset($junkDict[$bt[$bestJ + $bestSize]])
         ) {
             ++$bestSize;
         }
@@ -651,14 +675,18 @@ final class SequenceMatcher
      */
     private function chainA(): static
     {
-        $this->at = array_map($this->processLineWithOptions(...), $this->a);
+        $this->at = $this->shouldTransformLine()
+            ? array_map($this->processLineWithOptions(...), $this->a)
+            : $this->a;
 
         return $this;
     }
 
     private function chainB(): static
     {
-        $this->bt = array_map($this->processLineWithOptions(...), $this->b);
+        $this->bt = $this->shouldTransformLine()
+            ? array_map($this->processLineWithOptions(...), $this->b)
+            : $this->b;
 
         $length = \count($this->bt);
         $this->b2j = [];
@@ -686,6 +714,8 @@ final class SequenceMatcher
             unset($this->b2j[$char]);
         }
 
+        $this->b2jComplete = empty($popularDict);
+
         $this->junkDict = [];
         if (\is_callable($this->junkCallback)) {
             foreach (array_keys($popularDict) as $char) {
@@ -706,14 +736,10 @@ final class SequenceMatcher
         return $this;
     }
 
-    /**
-     * Checks if a particular character is in the junk dictionary
-     * for the list of junk characters.
-     *
-     * @return bool $b True if the character is considered junk. False if not.
-     */
-    private function isBJunk(string $b): bool
+    private function shouldTransformLine(): bool
     {
-        return isset($this->junkDict[$b]);
+        return $this->options->ignoreWhitespace
+            || $this->options->ignoreCase
+            || $this->options->ignoreLineEnding;
     }
 }

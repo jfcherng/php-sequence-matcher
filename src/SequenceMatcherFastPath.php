@@ -11,11 +11,21 @@ final class SequenceMatcherFastPath
 {
     private const int HELPER_SUFFIX_MINIMUM = 8;
 
+    /** Minimal length of the aligned prefix/suffix for the certified shortcut. */
+    private const int CERTIFIED_MIN_ALIGNED_SIZE = 12;
+
+    /** Maximal size of the non-aligned (changed) middle for the certified shortcut. */
+    private const int CERTIFIED_MAX_NON_ALIGNED_SIZE = 64;
+
+    /** Maximal number of differing elements in the non-aligned middle. */
+    private const int CERTIFIED_MAX_MISMATCHES = 8;
+
     /**
      * @param string[]                        $a
      * @param string[]                        $b
      * @param array<string,int[]>             $b2j
      * @param array<string,int>               $junk
+     * @param bool                            $b2jComplete whether $b2j contains every element of $b
      * @param \Closure(int,int,int,int):array $fallback
      *
      * @return null|int[]
@@ -25,6 +35,7 @@ final class SequenceMatcherFastPath
         array $b,
         array $b2j,
         array $junk,
+        bool $b2jComplete,
         int $alo,
         int $ahi,
         int $blo,
@@ -34,6 +45,7 @@ final class SequenceMatcherFastPath
         return self::beforeHelperSuffix($a, $b, $alo, $ahi, $blo, $bhi, $fallback)
             ?? self::uniformRange($a, $b, $b2j, $junk, $alo, $ahi, $blo, $bhi)
             ?? self::identicalRange($a, $b, $b2j, $junk, $alo, $ahi, $blo, $bhi)
+            ?? self::certifiedAlignedRange($a, $b, $junk, $b2jComplete, $alo, $ahi, $blo, $bhi)
             ?? self::singleInsertion($a, $b, $b2j, $junk, $alo, $ahi, $blo, $bhi);
     }
 
@@ -58,6 +70,17 @@ final class SequenceMatcherFastPath
             || $blo >= $bhi
             || $a[$ahi - 1] !== SequenceMatcher::APPENDED_HELPER_LINE
             || $b[$bhi - 1] !== SequenceMatcher::APPENDED_HELPER_LINE
+        ) {
+            return null;
+        }
+
+        // For common non-pathological cases, helper-only suffixes are short.
+        // Probe one token beyond the threshold first to avoid a full backward scan.
+        $probeSize = self::HELPER_SUFFIX_MINIMUM + 1;
+        if (
+            $ahi - $alo < $probeSize
+            || $bhi - $blo < $probeSize
+            || $a[$ahi - $probeSize] !== $b[$bhi - $probeSize]
         ) {
             return null;
         }
@@ -288,6 +311,123 @@ final class SequenceMatcherFastPath
         }
 
         return [$alo, $blo, $size];
+    }
+
+    /**
+     * Find the longest match when the two ranges are mostly aligned-identical.
+     *
+     * This is the common real-world case: two lines which differ by only a few
+     * characters. Scanning every occurrence pair, as the general algorithm does,
+     * is needlessly expensive there.
+     *
+     * The shortcut is only taken when it can be proven that no common substring
+     * longer than the aligned prefix/suffix exists:
+     *
+     * 1. Every element of $b outside the aligned prefix/suffix must not occur
+     *    anywhere in $a. Hence no common substring can cover such an element,
+     *    so every common substring lies inside a run of aligned-equal elements.
+     * 2. Every such run is no longer than the aligned prefix/suffix.
+     *
+     * The general algorithm then picks the aligned prefix (earliest possible $a
+     * index) or suffix (latest $a index, given the tie-breaking checks here).
+     *
+     * @param string[]          $a
+     * @param string[]          $b
+     * @param array<string,int> $junk
+     *
+     * @return null|int[]
+     */
+    private static function certifiedAlignedRange(
+        array $a,
+        array $b,
+        array $junk,
+        bool $b2jComplete,
+        int $alo,
+        int $ahi,
+        int $blo,
+        int $bhi
+    ): ?array {
+        if (!$b2jComplete || !empty($junk)) {
+            return null;
+        }
+
+        $aSize = $ahi - $alo;
+        $bSize = $bhi - $blo;
+        if ($aSize !== $bSize || $aSize < self::CERTIFIED_MIN_ALIGNED_SIZE) {
+            return null;
+        }
+        $minSize = $aSize;
+
+        $prefix = 0;
+        while ($prefix < $minSize && $a[$alo + $prefix] === $b[$blo + $prefix]) {
+            ++$prefix;
+        }
+
+        $suffix = 0;
+        $suffixMax = $minSize - $prefix;
+        while ($suffix < $suffixMax && $a[$ahi - $suffix - 1] === $b[$bhi - $suffix - 1]) {
+            ++$suffix;
+        }
+
+        $longest = max($prefix, $suffix);
+        if (
+            $longest < self::CERTIFIED_MIN_ALIGNED_SIZE
+            || $minSize - $prefix - $suffix > self::CERTIFIED_MAX_NON_ALIGNED_SIZE
+        ) {
+            return null;
+        }
+
+        // The aligned elements between the prefix and the suffix which differ.
+        $mismatches = [];
+        for ($offset = $prefix; $offset < $minSize - $suffix; ++$offset) {
+            if ($a[$alo + $offset] !== $b[$blo + $offset]) {
+                if (\count($mismatches) >= self::CERTIFIED_MAX_MISMATCHES) {
+                    return null;
+                }
+
+                $mismatches[] = $offset;
+            }
+        }
+
+        // Differing $b elements must not be matchable anywhere in $a, otherwise
+        // a common substring could cover (and cross) them.
+        foreach ($mismatches as $offset) {
+            if (\in_array($b[$blo + $offset], $a, true)) {
+                return null;
+            }
+        }
+
+        // Every aligned-equal run must be no longer than the wanted match.
+        $previous = $prefix - 1;
+        foreach ($mismatches as $offset) {
+            if ($offset - $previous - 1 > $longest) {
+                return null;
+            }
+            $previous = $offset;
+        }
+        if ($minSize - $suffix - $previous - 1 > $longest) {
+            return null;
+        }
+
+        if ($suffix <= $prefix) {
+            // The prefix starts at the earliest possible $a index, and at the
+            // earliest possible $b index as well.
+            return [$alo, $blo, $prefix];
+        }
+
+        // The suffix is the wanted match only if no same-size block starts
+        // earlier in $a, nor earlier in $b for that same $a start.
+        $aSuffixStart = $aSize - $suffix;
+        if (\in_array($a[$alo + $aSuffixStart], \array_slice($a, $alo, $aSuffixStart), true)) {
+            return null;
+        }
+
+        $bSuffixStart = $bSize - $suffix;
+        if (\in_array($b[$blo + $bSuffixStart], \array_slice($b, $blo, $bSuffixStart), true)) {
+            return null;
+        }
+
+        return [$ahi - $suffix, $bhi - $suffix, $suffix];
     }
 
     /**
