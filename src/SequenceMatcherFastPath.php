@@ -50,9 +50,9 @@ final class SequenceMatcherFastPath
     }
 
     /**
-     * @param string[] $a
-     * @param string[] $b
-     * @param \Closure $fallback callback returning a [i, j, size] tuple
+     * @param string[]                        $a
+     * @param string[]                        $b
+     * @param \Closure(int,int,int,int):array $fallback callback returning a [i, j, size] tuple
      *
      * @return null|int[]
      */
@@ -65,8 +65,14 @@ final class SequenceMatcherFastPath
         int $bhi,
         \Closure $fallback
     ): ?array {
+        // The helper lines only trail the complete sequences, so only the
+        // initial range can end with them. Restricting the shortcut to that
+        // range keeps recursive calls on the plain scan, which is cheaper for
+        // them than searching the helper suffix again.
         if (
-            $alo >= $ahi
+            $alo !== 0
+            || $blo !== 0
+            || $alo >= $ahi
             || $blo >= $bhi
             || $a[$ahi - 1] !== SequenceMatcher::APPENDED_HELPER_LINE
             || $b[$bhi - 1] !== SequenceMatcher::APPENDED_HELPER_LINE
