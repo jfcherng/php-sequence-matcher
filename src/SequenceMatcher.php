@@ -132,7 +132,7 @@ final class SequenceMatcher
         $this->options = $options;
 
         if ($needRerunChainB) {
-            $this->chainB();
+            $this->chainA()->chainB();
         }
 
         $this->resetCachedResults();
@@ -170,20 +170,19 @@ final class SequenceMatcher
      */
     public function setSequences(array $a, array $b): static
     {
-        $need_routine = false;
+        $aChanged = $this->a !== $a;
+        $bChanged = $this->b !== $b;
 
-        if ($this->a !== $a) {
-            $need_routine = true;
+        if ($aChanged) {
             $this->a = $a;
+            $this->chainA();
         }
-
-        if ($this->b !== $b) {
-            $need_routine = true;
+        if ($bChanged) {
             $this->b = $b;
+            $this->chainB();
         }
 
-        if ($need_routine) {
-            $this->chainB();
+        if ($aChanged || $bChanged) {
             $this->resetCachedResults();
         }
 
@@ -200,7 +199,7 @@ final class SequenceMatcher
     {
         if ($this->a !== $a) {
             $this->a = $a;
-            $this->chainB();
+            $this->chainA();
             $this->resetCachedResults();
         }
 
@@ -250,6 +249,21 @@ final class SequenceMatcher
         $bestI = $alo;
         $bestJ = $blo;
         $bestSize = 0;
+
+        $fastPath = SequenceMatcherFastPath::find(
+            $this->at,
+            $this->bt,
+            $this->b2j,
+            $this->junkDict,
+            $alo,
+            $ahi,
+            $blo,
+            $bhi,
+            $this->findLongestMatch(...),
+        );
+        if (isset($fastPath)) {
+            return $fastPath;
+        }
 
         $j2Len = [];
 
@@ -635,9 +649,15 @@ final class SequenceMatcher
      * Generate the internal arrays containing the list of junk and non-junk
      * characters for the second ($b) sequence.
      */
-    private function chainB(): static
+    private function chainA(): static
     {
         $this->at = array_map($this->processLineWithOptions(...), $this->a);
+
+        return $this;
+    }
+
+    private function chainB(): static
+    {
         $this->bt = array_map($this->processLineWithOptions(...), $this->b);
 
         $length = \count($this->bt);

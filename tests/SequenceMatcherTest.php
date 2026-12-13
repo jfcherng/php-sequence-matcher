@@ -388,6 +388,63 @@ NEW,
     }
 
     /**
+     * @covers \Jfcherng\Diff\SequenceMatcher::findLongestMatch
+     * @covers \Jfcherng\Diff\SequenceMatcher::getOpcodes
+     * @covers \Jfcherng\Diff\SequenceMatcherFastPath
+     */
+    public function testDenseRepeatedSequenceFastPathsPreserveOpcodes(): void
+    {
+        $old = array_fill(0, 100, 'a');
+        $new = $old;
+        $new[50] = 'b';
+
+        $this->sm->setSequences($old, $new);
+
+        self::assertSame([
+            [SequenceMatcher::OP_EQ, 0, 50, 0, 50],
+            [SequenceMatcher::OP_INS, 50, 50, 50, 51],
+            [SequenceMatcher::OP_EQ, 50, 99, 51, 100],
+            [SequenceMatcher::OP_DEL, 99, 100, 100, 100],
+        ], $this->sm->getOpcodes());
+    }
+
+    /**
+     * @covers \Jfcherng\Diff\SequenceMatcher::findLongestMatch
+     * @covers \Jfcherng\Diff\SequenceMatcher::getOpcodes
+     * @covers \Jfcherng\Diff\SequenceMatcherFastPath
+     */
+    public function testHelperSuffixFastPathPreservesOpcodes(): void
+    {
+        $old = array_fill(0, 100, 'a');
+        array_push($old, ...array_fill(0, 4, SequenceMatcher::APPENDED_HELPER_LINE));
+        $new = $old;
+        $new[50] = 'b';
+
+        $this->sm->setSequences($old, $new);
+
+        self::assertSame([
+            [SequenceMatcher::OP_EQ, 0, 50, 0, 50],
+            [SequenceMatcher::OP_REP, 50, 51, 50, 51],
+            [SequenceMatcher::OP_EQ, 51, 104, 51, 104],
+        ], $this->sm->getOpcodes());
+    }
+
+    /**
+     * @covers \Jfcherng\Diff\SequenceMatcher::findLongestMatch
+     * @covers \Jfcherng\Diff\SequenceMatcher::getOpcodes
+     * @covers \Jfcherng\Diff\SequenceMatcherFastPath
+     */
+    public function testSingleInsertionFastPathPreservesTieBreaking(): void
+    {
+        $this->sm->setSequences(['a', 'a'], ['b', 'a', 'a']);
+
+        self::assertSame([
+            [SequenceMatcher::OP_INS, 0, 0, 0, 1],
+            [SequenceMatcher::OP_EQ, 0, 2, 1, 3],
+        ], $this->sm->getOpcodes());
+    }
+
+    /**
      * @see https://github.com/jfcherng/php-sequence-matcher/issues/2
      */
     public function testCachingBugIssue2(): void
